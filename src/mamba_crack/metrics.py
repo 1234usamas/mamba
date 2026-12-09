@@ -29,6 +29,21 @@ def betti_numbers(mask: np.ndarray) -> tuple[int, int]:
     return beta_0, beta_1
 
 
+SMALL_CRACK_WIDTH = 3.0
+MEDIUM_CRACK_WIDTH = 8.0
+
+
+def crack_scale_name(width: float, foreground_pixels: float) -> str | None:
+    """Bin a crack by mean width in pixels: area / skeleton length."""
+    if foreground_pixels <= 0:
+        return None
+    if width < SMALL_CRACK_WIDTH:
+        return "small"
+    if width < MEDIUM_CRACK_WIDTH:
+        return "medium"
+    return "large"
+
+
 def batch_metrics(prediction: np.ndarray, target: np.ndarray) -> dict[str, float]:
     prediction_scores = prediction.astype(np.float32)
     prediction = prediction_scores >= 0.5
@@ -46,6 +61,9 @@ def batch_metrics(prediction: np.ndarray, target: np.ndarray) -> dict[str, float
     target_skeleton = skeletonize(target)
     topology_precision = (prediction_skeleton & target).sum() / (prediction_skeleton.sum() + 1e-8)
     topology_recall = (target_skeleton & prediction).sum() / (target_skeleton.sum() + 1e-8)
+    target_skeleton_pixels = float(target_skeleton.sum())
+    foreground_pixels = float(target.sum())
+    crack_width = foreground_pixels / target_skeleton_pixels if target_skeleton_pixels > 0 else 0.0
     topology_cldice = 2 * topology_precision * topology_recall / (topology_precision + topology_recall + 1e-8)
     true_negative = np.logical_and(~prediction, ~target).sum()
     accuracy = (true_positive + true_negative) / prediction.size
@@ -59,9 +77,11 @@ def batch_metrics(prediction: np.ndarray, target: np.ndarray) -> dict[str, float
         "precision": float(precision),
         "recall": float(recall),
         "accuracy": float(accuracy),
-        "map": average_precision(target, prediction.astype(np.float32)),
+        "map": average_precision(target, prediction_scores),
         "cldice": float(topology_cldice),
-        "foreground_pixels": float(target.sum()),
+        "foreground_pixels": foreground_pixels,
+        "crack_width": float(crack_width),
+        "crack_detection_accuracy": float(recall),
         "background_precision": float(background_precision),
         "background_recall": float(background_recall),
         "background_f1": float(background_f1),

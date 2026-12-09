@@ -9,10 +9,20 @@ data:
   mean: [0.0, 0.0, 0.0]
   std: [1.0, 1.0, 1.0]
   compute_stats: true
+light:
+  enabled: true
+  depth_cap_m: 5.0
+  attenuation: [0.28, 0.20, 0.08]
+  scatter: [0.04, 0.08, 0.14]
+  asymmetry: 0.7
+  scatter_angle_deg: 30.0
+  max_gain: 5.0
+  equalize: true
 augmentation:
   rotation: true
-  gain_min: 0.9
-  gain_max: 1.1
+  flip: true
+  gain_min: 0.8
+  gain_max: 1.2
 model:
   in_channels: 3
   base_channels: 32
@@ -21,12 +31,22 @@ model:
   snake_scan_warmup_epochs: 12
   use_dsconv: true
   use_cldice: true
+  use_multiscale: true
+  aspp_dilations: [6, 12, 18]
+loss:
+  enabled: true
+  lambda_curvature: 0.35
+  lambda_regularization: 0.04
 training:
-  epochs: 150
-  batch_size: 8
-  learning_rate: 0.001
+  epochs: 120
+  batch_size: 4
+  learning_rate: 0.0002
   weight_decay: 0.0001
   patience: 20
+  warmup_epochs: 2
+  monitor: cldice
+  grad_clip: 1.0
+  amp: true
   output_dir: runs/mamba_segmenter
   log_every: 20
   gallery_every: 10

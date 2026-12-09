@@ -176,25 +176,156 @@ class GatedBottleneckConv(nn.Module):
         return inputs + self.output(features * torch.sigmoid(gate))
 
 
+def _group_norm(channels: int) -> nn.GroupNorm:
+    for groups in (8, 4, 2, 1):
+        if channels % groups == 0:
+            return nn.GroupNorm(groups, channels)
+    return nn.GroupNorm(1, channels)
+
+
+class EncoderStage(nn.Module):
+    def __init__(self, in_channels: int, out_channels: int) -> None:
+        super().__init__()
+        self.down = nn.Conv2d(in_channels, out_channels, kernel_size=3, stride=2, padding=1, bias=False)
+        self.norm = _group_norm(out_channels)
+        self.refine = GatedBottleneckConv(out_channels)
+
+    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+        return self.refine(F.gelu(self.norm(self.down(inputs))))
+
+
+class AtrousPyramid(nn.Module):
+    """ASPP with the paper's dilation rates, default ``[6, 12, 18]``."""
+
+    def __init__(self, channels: int, dilations: tuple[int, ...] = (6, 12, 18)) -> None:
+        super().__init__()
+        branch_channels = max(channels // 4, 8)
+        branches: list[nn.Module] = [
+            nn.Sequential(
+                nn.Conv2d(channels, branch_channels, kernel_size=1, bias=False),
+                _group_norm(branch_channels),
+                nn.GELU(),
+            )
+        ]
+        for dilation in dilations:
+            branches.append(
+                nn.Sequential(
+                    nn.Conv2d(
+                        channels,
+                        branch_channels,
+                        kernel_size=3,
+                        padding=dilation,
+                        dilation=dilation,
+                        bias=False,
+                    ),
+                    _group_norm(branch_channels),
+                    nn.GELU(),
+                )
+            )
+        self.branches = nn.ModuleList(branches)
+        self.pool = nn.Sequential(
+            nn.AdaptiveAvgPool2d(1),
+            nn.Conv2d(channels, branch_channels, kernel_size=1, bias=False),
+            nn.GELU(),
+        )
+        self.project = nn.Sequential(
+            nn.Conv2d(branch_channels * (len(branches) + 1), channels, kernel_size=1, bias=False),
+            _group_norm(channels),
+            nn.GELU(),
+        )
+
+    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+        parts = [branch(inputs) for branch in self.branches]
+        pooled = self.pool(inputs)
+        pooled = F.interpolate(pooled, size=inputs.shape[-2:], mode="bilinear", align_corners=False)
+        parts.append(pooled)
+        return self.project(torch.cat(parts, dim=1))
+
+
+class SkipFuse(nn.Module):
+    def __init__(self, in_channels: int, skip_channels: int, out_channels: int) -> None:
+        super().__init__()
+        self.combine = nn.Sequential(
+            nn.Conv2d(in_channels + skip_channels, out_channels, kernel_size=3, padding=1, bias=False),
+            _group_norm(out_channels),
+            nn.GELU(),
+        )
+
+    def forward(self, inputs: torch.Tensor, skip: torch.Tensor) -> torch.Tensor:
+        upsampled = F.interpolate(inputs, size=skip.shape[-2:], mode="bilinear", align_corners=False)
+        return self.combine(torch.cat((upsampled, skip), dim=1))
+
+
 class MambaSegmenter(nn.Module):
-    """Four-stage standalone segmenter: DSConv, SS2D, GBC, and output head."""
+    """DSConv, SS2D, and GBC, with an optional multi-scale decoder.
+
+    The decoder follows Ai et al.: ASPP at dilations 6/12/18, encoder skips, and
+    learnable softmax weights over upsampled scales.
+    """
 
     def __init__(self, config: dict) -> None:
         super().__init__()
         model_config = config["model"]
         channels = model_config["base_channels"]
+        self.use_multiscale = bool(model_config.get("use_multiscale", False))
         self.feature_extractor = DynamicSnakeConv(
             model_config["in_channels"], channels, enabled=model_config["use_dsconv"]
         )
         self.mamba_core = SS2D(channels, model_config["state_size"], model_config["snake_scan"])
         self.gated_bottleneck = GatedBottleneckConv(channels)
         self.output_head = nn.Conv2d(channels, 1, kernel_size=1)
+        nn.init.constant_(self.output_head.bias, -2.0)
+        if not self.use_multiscale:
+            return
+        dilations = tuple(int(rate) for rate in model_config.get("aspp_dilations", [6, 12, 18]))
+        self.down1 = EncoderStage(channels, channels * 2)
+        self.down2 = EncoderStage(channels * 2, channels * 4)
+        self.down3 = EncoderStage(channels * 4, channels * 8)
+        self.aspp = AtrousPyramid(channels * 8, dilations)
+        self.up2 = SkipFuse(channels * 8, channels * 4, channels * 4)
+        self.up1 = SkipFuse(channels * 4, channels * 2, channels * 2)
+        self.up0 = SkipFuse(channels * 2, channels, channels)
+        self.scale_projections = nn.ModuleList(
+            [
+                nn.Conv2d(channels, channels, kernel_size=1, bias=False),
+                nn.Conv2d(channels * 2, channels, kernel_size=1, bias=False),
+                nn.Conv2d(channels * 4, channels, kernel_size=1, bias=False),
+                nn.Conv2d(channels * 8, channels, kernel_size=1, bias=False),
+            ]
+        )
+        # Softmax of these logits is about 0.66 / 0.19 / 0.12 / 0.03, so the
+        # full-resolution skip starts with most of the weight. The coarse ASPP
+        # map can still gain weight if it helps, but it does not blur thin cracks
+        # at the start of training.
+        self.scale_weights = nn.Parameter(torch.tensor([2.0, 0.75, 0.25, -1.0], dtype=torch.float32))
+
+    def _aggregate(self, features: tuple[torch.Tensor, ...]) -> torch.Tensor:
+        weights = torch.softmax(self.scale_weights, dim=0)
+        target = features[0].shape[-2:]
+        fused = None
+        for weight, projection, feature in zip(weights, self.scale_projections, features):
+            aligned = projection(feature)
+            if aligned.shape[-2:] != target:
+                aligned = F.interpolate(aligned, size=target, mode="bilinear", align_corners=False)
+            term = weight * aligned
+            fused = term if fused is None else fused + term
+        return fused
 
     def forward(self, inputs: torch.Tensor, snake_scan: Optional[bool] = None) -> torch.Tensor:
         features = self.feature_extractor(inputs)
         features = features + self.mamba_core(features, snake_scan=snake_scan)
         features = self.gated_bottleneck(features)
-        return torch.sigmoid(self.output_head(features))
+        if not self.use_multiscale:
+            return torch.sigmoid(self.output_head(features))
+        half = self.down1(features)
+        quarter = self.down2(half)
+        bottleneck = self.down3(quarter)
+        context = self.aspp(bottleneck) + bottleneck
+        decoded_quarter = self.up2(context, quarter)
+        decoded_half = self.up1(decoded_quarter, half)
+        decoded = self.up0(decoded_half, features)
+        fused = self._aggregate((decoded, decoded_half, decoded_quarter, context))
+        return torch.sigmoid(self.output_head(fused))
 
 
 def parameter_count(model: nn.Module) -> int:

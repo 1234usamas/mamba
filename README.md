@@ -1,16 +1,20 @@
 # Standalone Mamba Crack Segmenter
 
-This repository implements the **Option A component test** from the research brief: a standalone segmenter trained directly on the raw underwater crack images. Results must be described as a standalone segmenter ablation on raw degraded images, not as the final restoration-plus-segmentation system.
+This repository implements the **Option A component test** from the research brief: a standalone Mamba segmenter for underwater crack images. Training follows the light-propagation, multi-scale, and curvature-loss recipe in Ai et al., *Algorithms* 2025. Reported numbers are for this Mamba segmenter.
 
 ## Method
 
-- 70/15/15 image-level split with seed `42`; splitting happens before any training augmentation.
-- Every split is resized to `512x512` using bilinear interpolation for RGB images and nearest-neighbor interpolation for binary masks.
-- Global RGB mean and standard deviation are computed once from the training split and reused for validation and test.
-- Training augmentation is exactly: one random rotation from `0, 90, 180, 270` degrees and a random linear gain from `0.9` to `1.1`. Validation and test receive no augmentation.
-- The model is modular: learned-offset DSConv, SS2D scan core, Gated Bottleneck Convolution, and a sigmoid output head.
-- The SS2D module reports `mamba_backend`. The current CPU-compatible backend is `pytorch_selective_recurrence`: a state-size-aware diagonal SSM recurrence. It is not a GRU and is not silently presented as the official CUDA selective scan.
-- Training loss is `0.5 * softDice + 0.5 * clDice` by default. Betti-error is evaluation-only.
+The segmenter is still the standalone Mamba model: learned-offset DSConv, SS2D, gated bottleneck convolution, and a sigmoid head. Training adds the three underwater-crack methods from Ai et al., *Algorithms* 2025 ([10.3390/a18080462](https://doi.org/10.3390/a18080462)):
+
+- **Light propagation correction**, applied to every split before normalization. Depth is estimated from red-versus-green attenuation. Beer-Lambert inversion uses `c(green) = 0.2 m^-1`, a faster red attenuation, and a gain cap of 5×. A Henyey-Greenstein wide-angle term removes depth-dependent haze, then luminance histogram equalization restores contrast.
+- **Multi-scale decoder.** Full-resolution Mamba features are kept. An ASPP bottleneck uses dilation rates `6, 12, 18`, skip connections restore encoder detail, and softmax scale weights fuse the decoder levels.
+- **Curvature-guided loss.** The segmentation term stays `0.5 * softDice + 0.5 * clDice`. Image curvature up-weights boundary BCE with `λ1 = 0.35`. The spatial gradient of predicted curvature regularizes boundaries with `λ2 = 0.04`.
+
+The split is unchanged: 70/15/15 at image level with seed `42`, before augmentation. Images are resized to `512x512` (bilinear for RGB, nearest for masks). Mean and standard deviation are computed once on the corrected training split.
+
+Training augmentation is a random rotation from `0, 90, 180, 270` degrees, horizontal and vertical flips, and a brightness gain from `0.8` to `1.2`. Validation and test are not augmented.
+
+The SS2D module reports `mamba_backend`. The CPU backend is `fallback_backend`: a state-size-aware diagonal SSM recurrence. It is not a GRU and it is not the official CUDA selective scan. Betti error is evaluation-only. Crack detection accuracy is crack recall, `TP / (TP + FN)`. Scale bins use mean crack width (area / skeleton length): small `< 3 px`, medium `< 8 px`, large otherwise.
 
 ## Setup
 
@@ -47,7 +51,7 @@ under-crack-images/
 python train.py --config config.yaml
 ```
 
-The default configuration uses 512x512 images, batch size 8, AdamW, cosine annealing, up to 150 epochs, early stopping on validation clDice, a 12-epoch raster warmup, and TensorBoard logs. Each epoch prints loss, accuracy, IoU, Dice, clDice, crack F1, crack precision, crack recall, and Betti error for train and validation. These epoch metrics are also saved to `runs/mamba_segmenter/epoch_results.csv` and TensorBoard. The best checkpoint is written to `runs/mamba_segmenter/best.pt`.
+The default configuration uses 512x512 images, batch size 4, and AdamW. The learning rate warms up over 2 epochs to `2e-4`, then follows cosine annealing for up to 120 epochs. A 12-epoch raster warmup runs before snake scan. On CUDA, mixed precision is on and gradients are clipped to 1.0. Each epoch prints loss, accuracy, IoU, Dice, clDice, crack F1, precision, recall, crack detection accuracy, and Betti error, plus validation IoU for small, medium, and large cracks. Metrics are saved to `runs/mamba_segmenter/epoch_results.csv` and TensorBoard. The best checkpoint, chosen by validation clDice, is `runs/mamba_segmenter/best.pt`. Training stops early when validation clDice does not improve for 20 epochs.
 
 ### Run on Google Colab GPU
 
@@ -61,6 +65,9 @@ Useful ablations:
 python train.py --no-snake-scan
 python train.py --no-dsconv
 python train.py --no-cldice
+python train.py --no-light
+python train.py --no-multiscale
+python train.py --no-curvature
 ```
 
 ## Evaluate
@@ -69,7 +76,7 @@ python train.py --no-cldice
 python evaluate.py --checkpoint runs/mamba_segmenter/best.pt
 ```
 
-Evaluation writes per-image overlap metrics, foreground/background class metrics, Betti-error, measured inference FPS, a YAML summary, and a side-by-side test gallery. The headline topology result is `betti_error`; IoU, F1/Dice, precision, recall, and clDice are reported alongside it.
+Evaluation writes per-image overlap metrics, foreground/background class metrics, crack detection accuracy, Betti error, IoU by crack width, measured inference FPS, a YAML summary, and a side-by-side test gallery. The headline topology result is `betti_error`; IoU, F1/Dice, precision, recall, crack detection accuracy, and clDice are reported alongside it.
 
 ## Notes
 

@@ -39,13 +39,74 @@ def cldice(prediction: torch.Tensor, target: torch.Tensor, iterations: int = 20)
     return (2 * precision * sensitivity / (precision + sensitivity + 1e-6)).mean()
 
 
+def _luminance(image: torch.Tensor) -> torch.Tensor:
+    if image.shape[1] == 1:
+        return image
+    weights = image.new_tensor([0.299, 0.587, 0.114]).view(1, 3, 1, 1)
+    return (image * weights).sum(dim=1, keepdim=True)
+
+
+def _curvature(values: torch.Tensor) -> torch.Tensor:
+    """Magnitude of the discrete Laplacian, Equation (10) in Ai et al."""
+    dxx = values[:, :, :, 2:] - 2 * values[:, :, :, 1:-1] + values[:, :, :, :-2]
+    dyy = values[:, :, 2:, :] - 2 * values[:, :, 1:-1, :] + values[:, :, :-2, :]
+    dxx = F.pad(dxx, (1, 1, 0, 0))
+    dyy = F.pad(dyy, (0, 0, 1, 1))
+    return torch.sqrt(dxx.square() + dyy.square() + 1e-8)
+
+
+def _unit_mean(values: torch.Tensor) -> torch.Tensor:
+    return values / values.mean(dim=(2, 3), keepdim=True).clamp_min(1e-6)
+
+
+def _gradient_magnitude(values: torch.Tensor) -> torch.Tensor:
+    dx = F.pad(values[:, :, :, 1:] - values[:, :, :, :-1], (0, 1, 0, 0))
+    dy = F.pad(values[:, :, 1:, :] - values[:, :, :-1, :], (0, 0, 0, 1))
+    return torch.sqrt(dx.square() + dy.square() + 1e-8)
+
+
 class TopologyLoss(nn.Module):
-    def __init__(self, use_cldice: bool = True) -> None:
+    """Topology segmentation loss plus curvature guidance.
+
+    ``L = L_seg + λ1 L_curvature + λ2 L_reg`` with the paper's operating point
+    ``λ1 = 0.35`` and ``λ2 = 0.04``. ``L_seg`` stays the Dice/clDice topology
+    term. ``L_curvature`` is per-pixel BCE weighted by image curvature, and
+    ``L_reg`` penalizes spatial changes in the predicted curvature so crack
+    boundaries stay smooth.
+    """
+
+    def __init__(
+        self,
+        use_cldice: bool = True,
+        lambda_curvature: float = 0.0,
+        lambda_regularization: float = 0.0,
+    ) -> None:
         super().__init__()
         self.use_cldice = use_cldice
+        self.lambda_curvature = lambda_curvature
+        self.lambda_regularization = lambda_regularization
+        self.last_components = {"seg": 0.0, "curvature": 0.0, "regularization": 0.0}
 
-    def forward(self, prediction: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        prediction: torch.Tensor,
+        target: torch.Tensor,
+        image: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         dice_loss = 1 - soft_dice(prediction, target)
-        if not self.use_cldice:
-            return dice_loss
-        return 0.5 * dice_loss + 0.5 * (1 - cldice(prediction, target))
+        segmentation = dice_loss if not self.use_cldice else 0.5 * dice_loss + 0.5 * (1 - cldice(prediction, target))
+        curvature_term = prediction.new_zeros(())
+        regularization = prediction.new_zeros(())
+        if self.lambda_curvature > 0 and image is not None:
+            kappa = _unit_mean(_curvature(_luminance(image.detach())))
+            pixel_loss = F.binary_cross_entropy(prediction.clamp(1e-6, 1 - 1e-6), target, reduction="none")
+            curvature_term = (kappa * pixel_loss).mean()
+        if self.lambda_regularization > 0:
+            predicted_curvature = _unit_mean(_curvature(prediction))
+            regularization = _gradient_magnitude(predicted_curvature).mean()
+        self.last_components = {
+            "seg": float(segmentation.detach()),
+            "curvature": float(curvature_term.detach()),
+            "regularization": float(regularization.detach()),
+        }
+        return segmentation + self.lambda_curvature * curvature_term + self.lambda_regularization * regularization
